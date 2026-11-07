@@ -1,15 +1,31 @@
-"""Run preprocessing, default CV, optional nested tuning, and final evaluation."""
+"""Run model comparison using development-set cross-validation only."""
+import hashlib
+import json
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import yaml
 from sklearn.model_selection import StratifiedKFold
 
 from src.data import load_data
 from src.evaluate import (
-    cross_validate_pipeline, cv_report, fairness_report,
-    oof_classification_report, test_classification_report,
+    build_scorers,
+    cross_validate_pipeline,
+    corrected_paired_test,
+    cv_report,
+    fairness_report,
+    oof_classification_report,
+    risk_ranking_report,
 )
 from src.model import build_pipeline
-from src.preprocessing import clean_dataset, drop_duplicate_rows, split_dev_test, split_features_target
-from src.results import save_run
+from src.preprocessing import (
+    clean_dataset,
+    drop_duplicate_rows,
+    split_dev_test,
+    split_features_target,
+)
+from src.results import save_run, save_scores
 from src.tuning import nested_cross_validate, tune_pipeline, tuning_report
 
 
@@ -22,43 +38,93 @@ def make_cv(config: dict) -> StratifiedKFold:
     values = config["cv"]
     shuffle = values.get("shuffle", True)
     return StratifiedKFold(
-        n_splits=values["n_splits"], shuffle=shuffle,
+        n_splits=values["n_splits"],
+        shuffle=shuffle,
         random_state=values.get("random_state") if shuffle else None,
     )
 
 
+def _comparison_key(config: dict) -> str:
+    """Identify runs that used the same data, cleaning, preprocessing, and folds."""
+    data_path = Path(config["data"]["path"])
+    dataset_hash = hashlib.sha256(data_path.read_bytes()).hexdigest()
+    identity = {
+        "dataset_sha256": dataset_hash,
+        "data": config["data"],
+        "test_set": config["test_set"],
+        "diagnostics": config["diagnostics"],
+        "preprocessing": config["preprocessing"],
+        "cv": {
+            key: config["cv"].get(key)
+            for key in ("n_splits", "shuffle", "random_state")
+        },
+    }
+    encoded = json.dumps(identity, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def main():
     config = load_config()
+    with TemporaryDirectory(prefix="pipeline_cache_") as cache_dir:
+        _run(config, cache_dir)
+
+
+def _run(config: dict, cache_dir: str):
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     df = clean_dataset(load_data(config["data"]["path"]), config["diagnostics"])
     df = drop_duplicate_rows(df, config["diagnostics"].get("id_column"))
     X, y, extras = split_features_target(
         df, config["data"], config["preprocessing"].get("mnar_indicator_sources", [])
     )
-    X_dev, X_test, y_dev, y_test, extras_dev, extras_test = split_dev_test(
-        X, y, extras, test_size=config["test_set"]["size"],
+    X_dev, X_locked, y_dev, _, extras_dev, _ = split_dev_test(
+        X,
+        y,
+        extras,
+        test_size=config["test_set"]["size"],
         random_state=config["test_set"]["random_state"],
     )
 
     model_config = config["model"]
     model_name = model_config["type"]
-    pipeline = build_pipeline(config["preprocessing"], model_config)
+    selection_config = config.get("feature_selection", {})
+    pipeline = build_pipeline(
+        config["preprocessing"], model_config, selection_config, memory=cache_dir
+    )
     outer_cv = make_cv(config)
-    scoring = config["cv"].get("scoring", "accuracy")
-    n_jobs = config["cv"].get("n_jobs", 1)
+    cv_config = config["cv"]
+    metrics = cv_config["metrics"]
+    selection_metric = cv_config["selection_metric"]
+    if selection_metric not in metrics:
+        raise ValueError(
+            f"Selection metric {selection_metric!r} must be listed in cv.metrics."
+        )
+    scorers = build_scorers(metrics)
+    n_jobs = cv_config.get("n_jobs", 1)
+    threshold = config.get("evaluation", {}).get("threshold", 0.5)
+    if not 0 <= threshold <= 1:
+        raise ValueError(f"Evaluation threshold must be between 0 and 1; got {threshold}.")
 
-    default_scores, default_oof = cross_validate_pipeline(
-        pipeline, X_dev, y_dev, outer_cv, scoring, n_jobs=n_jobs
+    default_scores, default_oof_proba = cross_validate_pipeline(
+        pipeline, X_dev, y_dev, outer_cv, scorers, selection_metric, n_jobs=n_jobs
     )
     report_parts = [
         f"MODEL: {model_name}\n" + "=" * 60,
         "DEFAULT CROSS-VALIDATION",
-        cv_report(default_scores, scoring),
+        cv_report(default_scores, selection_metric),
     ]
-    evaluation_oof = default_oof
+    evaluation_scores = default_scores
+    evaluation_oof_proba = default_oof_proba
+    tuned = False
+    selected_params = model_config.get("params", {})
+    final_pipeline = pipeline
 
     tuning = config.get("tuning", {})
     search_space = tuning.get("search_spaces", {}).get(model_name)
-    final_pipeline = pipeline
+    if tuning.get("enabled", False) and selection_config.get("enabled", False):
+        search_space = {
+            **(search_space or {}),
+            **selection_config.get("search_space", {}),
+        }
     if tuning.get("enabled", False):
         if not search_space:
             options = list((tuning.get("search_spaces") or {}).keys())
@@ -67,47 +133,156 @@ def main():
                 f"Available search spaces: {options}"
             )
         inner_cv = StratifiedKFold(
-            n_splits=tuning["n_splits"], shuffle=True,
+            n_splits=tuning["n_splits"],
+            shuffle=True,
             random_state=tuning.get("random_state"),
         )
-        nested_scores, nested_oof = nested_cross_validate(
-            pipeline, X_dev, y_dev, outer_cv, inner_cv, scoring, search_space,
-            tuning["n_trials"], tuning.get("random_state", 42), n_jobs,
+        nested_scores, nested_oof_proba = nested_cross_validate(
+            pipeline,
+            X_dev,
+            y_dev,
+            outer_cv,
+            inner_cv,
+            scorers,
+            selection_metric,
+            search_space,
+            tuning["n_trials"],
+            tuning.get("random_state", 42),
+            n_jobs,
         )
         final_pipeline, study = tune_pipeline(
-            pipeline, X_dev, y_dev, inner_cv, scoring, search_space,
-            tuning["n_trials"], tuning.get("random_state", 42), n_jobs,
+            pipeline,
+            X_dev,
+            y_dev,
+            inner_cv,
+            scorers[selection_metric],
+            search_space,
+            tuning["n_trials"],
+            tuning.get("random_state", 42),
+            n_jobs,
         )
-        evaluation_oof = nested_oof
+        evaluation_scores = nested_scores
+        evaluation_oof_proba = nested_oof_proba
+        tuned = True
+        selected_params = study.best_params
         report_parts.extend([
             "TUNED NESTED CROSS-VALIDATION",
-            cv_report(nested_scores, scoring),
-            tuning_report(study, nested_scores, scoring),
+            cv_report(nested_scores, selection_metric),
+            tuning_report(study, nested_scores, selection_metric),
         ])
 
+    if tuned:
+        final_pipeline.set_params(**study.best_params)
+    final_pipeline.fit(X_dev, y_dev)
+    preprocessed_names = final_pipeline.named_steps["prep"].get_feature_names_out()
+    if selection_config.get("enabled", False):
+        selector = final_pipeline.named_steps["select"]
+        kept_names = preprocessed_names[selector.get_support()]
+    else:
+        kept_names = preprocessed_names
     report_parts.extend([
-        oof_classification_report(y_dev, evaluation_oof),
+        f"Features kept ({len(kept_names)} of {len(preprocessed_names)}): "
+        + ", ".join(kept_names.astype(str)),
+        "Final feature selector/model fit on development data only; the locked test set was not used.",
+    ])
+    report_parts.extend([
+        oof_classification_report(y_dev, evaluation_oof_proba, threshold),
         fairness_report(
-            y_dev, evaluation_oof, extras_dev, config["data"]["sensitive_attr"]
+            y_dev,
+            evaluation_oof_proba,
+            extras_dev,
+            config["data"]["sensitive_attr"],
+            threshold,
+        ),
+        risk_ranking_report(y_dev, evaluation_oof_proba, extras_dev),
+        (
+            f"Development rows used for CV: {len(X_dev)}. "
+            f"Locked test rows held aside: {len(X_locked)}; not used for fitting, "
+            "selection, reporting, or scoreboard comparisons."
         ),
     ])
-
-    final_pipeline.fit(X_dev, y_dev)
-    y_test_pred = final_pipeline.predict(X_test)
-    test_report = test_classification_report(y_test, y_test_pred)
-    test_report += "\n" + fairness_report(
-        y_test, y_test_pred, extras_test,
-        sensitive_attr=config["data"]["sensitive_attr"],
-        evaluation_label="locked test set, final model only",
-    )
-    report_parts.extend([
-        f"Final model: {model_name}, refit on all {len(X_dev)} development rows.",
-        test_report,
-        f"Locked test set evaluated once: {len(X_test)} rows.",
-    ])
     report = "\n\n".join(report_parts) + "\n"
-    path = save_run(config.get("output", {}).get("results_dir", "results"), config, report)
-    print(f"Full results saved to {path}")
+
+    validation_scores = evaluation_scores[f"validation_{selection_metric}"]
+    row = {
+        "run_id": run_id,
+        "model": model_name,
+        "model_params": json.dumps(model_config.get("params", {}), sort_keys=True),
+        "selected_params": json.dumps(selected_params, sort_keys=True),
+        "preprocessing": (
+            f"encoder={config['preprocessing']['encoder']};"
+            f"scaler={config['preprocessing']['scaler']}"
+        ),
+        "selection_metric": selection_metric,
+        "threshold": threshold,
+        "feature_selection": json.dumps({
+            "enabled": selection_config.get("enabled", False),
+            "min_votes": (
+                selected_params.get(
+                    "select__min_votes", selection_config.get("min_votes")
+                )
+                if selection_config.get("enabled", False)
+                else None
+            ),
+        }, sort_keys=True),
+        "score_mean": float(validation_scores.mean()),
+        "score_std": float(validation_scores.std(ddof=1)),
+        "fold_scores": json.dumps([float(value) for value in validation_scores]),
+        "dummy_mean": float(
+            cross_validate_pipeline(
+                build_pipeline(config["preprocessing"], {"type": "dummy"}, memory=cache_dir),
+                X_dev,
+                y_dev,
+                outer_cv,
+                {selection_metric: scorers[selection_metric]},
+                selection_metric,
+                n_jobs=n_jobs,
+            )[0][f"validation_{selection_metric}"].mean()
+        ),
+        "untuned_mean": float(default_scores[f"validation_{selection_metric}"].mean()),
+        "tuned": tuned,
+        "comparison_key": _comparison_key(config),
+    }
+    scoreboard = save_scores(
+        config.get("output", {}).get("scoreboard", "results/runs.csv"), row
+    )
+    report_parts.append("COMPARABLE RUNS SCOREBOARD")
+    report_parts.append(
+        scoreboard[
+            ["run_id", "model", "feature_selection", "selection_metric", "score_mean", "score_std",
+             "dummy_mean", "untuned_mean", "tuned"]
+        ].to_string(index=False, float_format=lambda value: f"{value:.3f}")
+    )
+    if len(scoreboard) > 1:
+        best = scoreboard.iloc[0]
+        best_folds = json.loads(best["fold_scores"])
+        ratio = 1 / (cv_config["n_splits"] - 1)
+        comparisons = ["Corrected paired t-tests vs. the highest-scoring run:"]
+        for _, candidate in scoreboard.iloc[1:].iterrows():
+            result = corrected_paired_test(
+                best_folds, json.loads(candidate["fold_scores"]), ratio
+            )
+            best_selection = json.loads(best["feature_selection"])["enabled"]
+            candidate_selection = json.loads(candidate["feature_selection"])["enabled"]
+            comparisons.append(
+                f"  {best['model']} (selection {'on' if best_selection else 'off'}, "
+                f"{best['run_id']}) vs {candidate['model']} "
+                f"(selection {'on' if candidate_selection else 'off'}, "
+                f"{candidate['run_id']}): "
+                f"mean difference={result['mean_difference']:+.3f}, "
+                f"p={result['p_value']:.3f}"
+            )
+        comparisons.append(
+            "Exploratory, unadjusted p-values; models must share the same data and folds."
+        )
+        report_parts.append("\n".join(comparisons))
+    report = "\n\n".join(report_parts) + "\n"
+
+    results_path = save_run(
+        config.get("output", {}).get("results_dir", "results"), config, report, run_id
+    )
+    print(report)
+    print(f"Full results saved to {results_path}")
 
 
 if __name__ == "__main__":

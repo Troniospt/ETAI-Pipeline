@@ -1,10 +1,19 @@
 """Model and full preprocessing/model pipeline construction."""
+import numpy as np
+from sklearn.base import BaseEstimator
 from sklearn.linear_model import LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import AdaBoostClassifier, BaggingClassifier, RandomForestClassifier
+from sklearn.feature_selection import SelectorMixin
+from sklearn.ensemble import (
+    AdaBoostClassifier, BaggingClassifier, GradientBoostingClassifier,
+    HistGradientBoostingClassifier, RandomForestClassifier,
+)
+from sklearn.naive_bayes import GaussianNB
 from sklearn.random_projection import SparseRandomProjection
 from sklearn.pipeline import Pipeline
+from sklearn.utils.validation import check_is_fitted, validate_data
+from xgboost import XGBClassifier
 
 from src.preprocessing import build_preprocessor
 
@@ -32,6 +41,44 @@ def adaboost(max_depth: int = 1, random_state=None, **params):
     estimator = DecisionTreeClassifier(max_depth=max_depth, random_state=random_state)
     return AdaBoostClassifier(estimator=estimator, random_state=random_state, **params)
 
+
+class VoteSelector(SelectorMixin, BaseEstimator):
+    """Keep features selected by at least ``min_votes`` of three fitted voters."""
+
+    def __init__(self, min_votes: int = 2, random_state=None):
+        self.min_votes = min_votes
+        self.random_state = random_state
+
+    def fit(self, X, y):
+        if self.min_votes not in (1, 2, 3):
+            raise ValueError("min_votes must be 1, 2, or 3.")
+        X, y = validate_data(self, X, y, reset=True, accept_sparse=False)
+        forest = RandomForestClassifier(
+            n_estimators=200,
+            min_samples_leaf=20,
+            random_state=self.random_state,
+            n_jobs=-1,
+        ).fit(X, y)
+        booster = GradientBoostingClassifier(random_state=self.random_state).fit(X, y)
+        lasso = LogisticRegression(
+            l1_ratio=1.0,
+            C=0.01,
+            solver="liblinear",
+            random_state=self.random_state,
+        ).fit(X, y)
+        self.votes_ = (
+            (forest.feature_importances_ > forest.feature_importances_.mean()).astype(int)
+            + (booster.feature_importances_ > booster.feature_importances_.mean()).astype(int)
+            + (np.abs(lasso.coef_[0]) > 1e-8).astype(int)
+        )
+        self.support_ = self.votes_ >= self.min_votes
+        return self
+
+    def _get_support_mask(self):
+        check_is_fitted(self, "support_")
+        return self.support_
+
+
 _MODELS = {
     # always predicts the most frequent class -- the floor every real model must beat
     "dummy": DummyClassifier,
@@ -40,6 +87,10 @@ _MODELS = {
     "random_forest": RandomForestClassifier,
     "oblique_random_forest": oblique_random_forest,
     "adaboost": adaboost,
+    "gradient_boosting": GradientBoostingClassifier,
+    "hist_gradient_boosting": HistGradientBoostingClassifier,
+    "naive_bayes": GaussianNB,
+    "xgboost": XGBClassifier,
 }
 
 
@@ -53,9 +104,21 @@ def build_model(model_config: dict):
     return _MODELS[model_type](**params)
 
 
-def build_pipeline(preprocessing_config: dict, model_config: dict) -> Pipeline:
-    """Keep every learned preprocessing operation inside the fitted estimator."""
-    return Pipeline([
-        ("prep", build_preprocessor(preprocessing_config)),
-        ("model", build_model(model_config)),
-    ])
+def build_pipeline(
+    preprocessing_config: dict,
+    model_config: dict,
+    selection_config: dict = None,
+    memory=None,
+) -> Pipeline:
+    """Build a leak-safe preprocessing, selection, and model pipeline."""
+    steps = [("prep", build_preprocessor(preprocessing_config))]
+    if selection_config and selection_config.get("enabled", False):
+        steps.append((
+            "select",
+            VoteSelector(
+                min_votes=selection_config.get("min_votes", 2),
+                random_state=selection_config.get("random_state"),
+            ),
+        ))
+    steps.append(("model", build_model(model_config)))
+    return Pipeline(steps, memory=memory)

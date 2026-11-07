@@ -30,6 +30,15 @@ The ensemble comparison showed that tuning was most useful for the two forest mo
 
 AdaBoost achieved the highest nested cross-validation mean, but its advantage over Random Forest was only 0.001, which is much smaller than the fold-to-fold standard deviations of 0.017 and 0.015. The tuned ensembles should therefore be considered practically tied rather than treating AdaBoost as a clear winner. I would report AdaBoost's honest nested score of 68.2% ± 1.7% as the numerical best result, while noting that Random Forest is an equally reasonable choice and that all models appear to be approaching the performance limit of the available features.
 
+WEEK 7: 
+Gradient boosting and probability-based evaluation , Added Gradient Boosting, HistGradientBoosting and GaussianNB; out-of-fold probabilities; multi-metric evaluation with ROC-AUC as the selection metric; FPR/FNR fairness reports; COMPAS decile ranking comparison; and a comparable-runs scoreboard with corrected paired tests. 
+
+An initial  5-fold run of Gradient Boosting achieved a mean ROC-AUC of 0.727 and accuracy of 0.680 . On the same development rows with a known COMPAS decile score, out-of-fold ROC-AUC , average precision were 0.725 and 0.685 for our model and 0.703 and 0.628 for COMPAS. These are preliminary results, maybe not evidence that this model is the final ; 
+
+WEEK 8: 
+Feature selection and XGBoost , Added XGBoost and a voting feature selector fitted inside each cross-validation fold. The selector's min_votes setting is tuned together with the model using nested cross-validation; reports list the features retained, and the pipeline caches reusable fitted steps during tuning. |
+
+In an exploratory five-fold nested-CV run with five Optuna trials, XGBoost achieved a ROC-AUC of 0.725  with feature selection and 0.728 without it. The selected model retained 2 of 10 features: age and priors_count. The corrected test found no significant difference between the runs (difference = 0.003 in favour of no selection, p = 0.451), so these results do not show that selection improves predictive performance. The run used five trials rather than the configured 30 and should be treated as preliminary; neither run used the locked test set.
 
 This is the **starting point** for your semester project: a small but *complete* predictive pipeline -- every piece a real project needs (entry point, config, data loading, preprocessing, model, evaluation), just kept as simple as possible for now.
 
