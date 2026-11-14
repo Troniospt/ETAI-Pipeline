@@ -1,10 +1,12 @@
 """Run model comparison using development-set cross-validation only."""
+import argparse
 import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import pandas as pd
 import yaml
 from sklearn.model_selection import StratifiedKFold
 
@@ -17,6 +19,7 @@ from src.evaluate import (
     fairness_report,
     oof_classification_report,
     risk_ranking_report,
+    _positive_class_probability,
 )
 from src.model import build_pipeline
 from src.preprocessing import (
@@ -63,8 +66,8 @@ def _comparison_key(config: dict) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def main():
-    config = load_config()
+def main(config_path: str = "config.yaml"):
+    config = load_config(config_path)
     with TemporaryDirectory(prefix="pipeline_cache_") as cache_dir:
         _run(config, cache_dir)
 
@@ -194,13 +197,17 @@ def _run(config: dict, cache_dir: str):
             config["data"]["sensitive_attr"],
             threshold,
         ),
-        risk_ranking_report(y_dev, evaluation_oof_proba, extras_dev),
         (
             f"Development rows used for CV: {len(X_dev)}. "
             f"Locked test rows held aside: {len(X_locked)}; not used for fitting, "
             "selection, reporting, or scoreboard comparisons."
         ),
     ])
+    if extras_dev is not None and "decile_score" in extras_dev.columns:
+        report_parts.append(risk_ranking_report(y_dev, evaluation_oof_proba, extras_dev))
+    prediction_report = _predict_new_data(final_pipeline, config)
+    if prediction_report:
+        report_parts.append(prediction_report)
     report = "\n\n".join(report_parts) + "\n"
 
     validation_scores = evaluation_scores[f"validation_{selection_metric}"]
@@ -285,5 +292,49 @@ def _run(config: dict, cache_dir: str):
     print(f"Full results saved to {results_path}")
 
 
+def _predict_new_data(pipeline, config: dict):
+    """Generate configured label-free predictions without dropping input rows."""
+    prediction_config = config.get("prediction")
+    if not prediction_config:
+        return None
+
+    raw = load_data(prediction_config["path"])
+    id_column = config["diagnostics"].get("id_column")
+    if not id_column or id_column not in raw.columns:
+        raise KeyError(
+            f"Prediction data must include the configured id column {id_column!r}."
+        )
+    ids = raw[id_column].copy()
+    cleaned = clean_dataset(raw, config["diagnostics"])
+    X_new, y_new, _ = split_features_target(
+        cleaned,
+        config["data"],
+        config["preprocessing"].get("mnar_indicator_sources", []),
+    )
+    if y_new is not None:
+        raise ValueError("Prediction data must not contain the configured target column.")
+    if len(X_new) != len(ids):
+        raise RuntimeError("Preprocessing changed the number of prediction rows.")
+
+    probabilities = _positive_class_probability(pipeline, X_new)
+    threshold = config.get("evaluation", {}).get("threshold", 0.5)
+    predictions = (probabilities >= threshold).astype(int)
+    output = Path(config["output"]["predictions_path"])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        id_column: ids.to_numpy(),
+        "probability": probabilities,
+        "prediction": predictions,
+    }).to_csv(output, index=False)
+    return f"New-data predictions: {len(ids)} rows saved to {output}."
+
+
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "config",
+        nargs="?",
+        default="config.yaml",
+        help="YAML config path (default: config.yaml)",
+    )
+    main(parser.parse_args().config)

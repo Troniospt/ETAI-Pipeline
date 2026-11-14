@@ -40,6 +40,23 @@ Feature selection and XGBoost , Added XGBoost and a voting feature selector fitt
 
 In an exploratory five-fold nested-CV run with five Optuna trials, XGBoost achieved a ROC-AUC of 0.725  with feature selection and 0.728 without it. The selected model retained 2 of 10 features: age and priors_count. The corrected test found no significant difference between the runs (difference = 0.003 in favour of no selection, p = 0.451), so these results do not show that selection improves predictive performance. The run used five trials rather than the configured 30 and should be treated as preliminary; neither run used the locked test set.
 
+WEEK 9: 
+Beyond COMPAS: Adult income Added an Adult config, dataset-specific cleaning, generic fairness reporting, and predictions for unlabeled rows.
+
+Beyond COMPAS — Adult income
+
+adult-specific rules handle `?` values and valid 17-year-olds; the fairness audit uses `sex`, while COMPAS-only comparisons are skipped. The pipeline generates predictions for all 2,000 new rows, preserving their IDs.
+
+| Run | ROC-AUC | Accuracy | F1 (threshold 0.5) | Features |
+|---|---:|---:|---:|---|
+| XGBoost, selection on | 0.903 ± 0.011 | 0.849 ± 0.005 | 0.654 ± 0.022 | 10/149 |
+| XGBoost, selection off, nested CV (5 trials) | 0.904 ± 0.018 | 0.857 ± 0.016 | 0.673 ± 0.038 | 149/149 |
+
+Feature selection retained `age`, `education_num`, `capital_gain`, `capital_loss`, `hours_per_week`, `v01`, `marital_status_Married-civ-spouse`, `marital_status_Never-married`, `occupation_Exec-managerial`, and `relationship_Wife`. The no-selection model met all three targets (ROC-AUC ≥ 0.90, accuracy ≥ 0.855, F1 ≥ 0.66); the locked test set was not used.
+
+
+
+
 This is the **starting point** for your semester project: a small but *complete* predictive pipeline -- every piece a real project needs (entry point, config, data loading, preprocessing, model, evaluation), just kept as simple as possible for now.
 
 The task: predict two-year recidivism using ProPublica's COMPAS
@@ -79,6 +96,9 @@ go on.
 | 4 | Preprocessing and cross-validation | Leakage-safe preprocessing inside a scikit-learn pipeline, a locked test set, stratified CV, out-of-fold reports, and comparison of baseline models. |
 | 5 | Hyperparameter tuning | Optuna search spaces and nested cross-validation so tuned models are assessed on outer folds that were not used to choose their parameters. |
 | 6 | Ensembles | Random forest, an oblique random-projection forest, and AdaBoost, with model-specific nested-CV search spaces. |
+| 7 | Probability-based evaluation | Gradient boosting, HistGradientBoosting and GaussianNB; out-of-fold probabilities, ROC-AUC model selection, fairness-rate reports, and a comparable-runs scoreboard. |
+| 8 | Feature selection and XGBoost | XGBoost and a voting feature selector fitted inside each CV fold, with nested tuning of the selector and model. |
+| 9 | Beyond COMPAS: new data | Added an independent Adult income config, generalized fairness reporting for data without COMPAS scores, and generated predictions for the unlabeled Adult rows. |
 
 ## Model evaluation
 
@@ -107,6 +127,7 @@ The default and nested-CV values reproduce the supplied class notebook and pre-r
 | AdaBoost | 0.676 ± 0.012 (+0.006) | 0.682 ± 0.017 (+0.004) | 0.684 | `max_depth=4`, `n_estimators=220`, `learning_rate=0.025` |
 
 AdaBoost has the highest nested-CV mean, but its lead over random forest is only 0.001, far below either model's fold-to-fold standard deviation. The three tuned ensembles are therefore effectively tied on these folds; selecting AdaBoost as an unequivocal winner would overstate the evidence. Tuning chiefly helps the default forests, whose deep trees overfit, while default AdaBoost with shallow stumps is already well controlled. The number to report for model comparison is the honest nested-CV score—not the best tuning-trial score—with AdaBoost at 0.682 ± 0.017 as the narrow numerical leader.
+
 
 ## Environment setup
 

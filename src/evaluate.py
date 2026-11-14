@@ -210,22 +210,27 @@ def fairness_report(
     threshold: float = 0.5,
     evaluation_label: str = "development set, out-of-fold",
 ) -> str:
-    """Report FPR/FNR by group for the model and COMPAS's categorical score."""
-    required = {sensitive_attr, "score_text"}
+    """Report FPR/FNR by group, plus COMPAS rates when its score is available."""
+    required = {sensitive_attr}
     missing = required.difference(extras.columns)
     if missing:
         raise KeyError(f"Fairness audit is missing required columns: {sorted(missing)}")
+    has_compas_score = "score_text" in extras.columns
 
     y_true = np.asarray(y_true)
     y_pred_model = (np.asarray(y_score) >= threshold).astype(int)
     df = extras.reset_index(drop=True).copy()
     df["y_true"] = y_true
     df["y_pred_model"] = y_pred_model
-    df["compas_known"] = df["score_text"].notna()
-    df["y_pred_compas"] = df["score_text"].isin(["Medium", "High"]).astype(int)
+    if has_compas_score:
+        df["compas_known"] = df["score_text"].notna()
+        df["y_pred_compas"] = df["score_text"].isin(["Medium", "High"]).astype(int)
 
     def rates(group: pd.DataFrame, prediction: str) -> str:
-        known = group if prediction == "y_pred_model" else group[group["compas_known"]]
+        known = (
+            group if prediction == "y_pred_model"
+            else group[group["compas_known"]]
+        )
         negatives = known[known["y_true"] == 0]
         positives = known[known["y_true"] == 1]
         fpr = f"{(negatives[prediction] == 1).mean():.3f}" if len(negatives) else "n/a"
@@ -245,7 +250,8 @@ def fairness_report(
         label = "<missing>" if pd.isna(group) else str(group)
         lines.append(f"  {label} (all rows n={len(group_rows)}):")
         lines.append(f"    Our model: {rates(group_rows, 'y_pred_model')}")
-        lines.append(f"    COMPAS score_text: {rates(group_rows, 'y_pred_compas')}")
+        if has_compas_score:
+            lines.append(f"    COMPAS score_text: {rates(group_rows, 'y_pred_compas')}")
     lines.extend([
         "",
         "Rates for very small groups are unstable; inspect the denominators before comparing groups.",

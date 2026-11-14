@@ -18,9 +18,10 @@ from src.evaluate import (
     risk_ranking_report,
 )
 from src.model import VoteSelector, build_model, build_pipeline
-from src.preprocessing import split_features_target
+from src.preprocessing import clean_dataset, split_features_target
 from src.results import save_scores
 from src.tuning import nested_cross_validate
+from main import _predict_new_data
 
 
 class PipelineEvaluationTests(unittest.TestCase):
@@ -86,6 +87,77 @@ class PipelineEvaluationTests(unittest.TestCase):
         self.assertIn("Rates for very small groups are unstable", fairness)
         self.assertIn("ROC-AUC", ranking)
         self.assertIn("same 3 development rows", ranking)
+
+    def test_fairness_audit_works_without_compas_reference_scores(self):
+        extras = pd.DataFrame({"sex": ["Female", "Male", "Female", "Male"]})
+        report = fairness_report(
+            np.array([0, 1, 0, 1]),
+            np.array([0.2, 0.8, 0.7, 0.4]),
+            extras,
+            sensitive_attr="sex",
+        )
+
+        self.assertIn("by sex", report)
+        self.assertIn("FPR=", report)
+        self.assertNotIn("COMPAS score_text", report)
+
+    def test_configured_placeholders_become_missing_without_compas_columns(self):
+        data = pd.DataFrame({
+            "age": [17, 16],
+            "workclass": ["Private", "?"],
+        })
+        cleaned = clean_dataset(
+            data,
+            {
+                "placeholder_tokens": ["?", "nan"],
+                "canonical_categories": {"workclass": {}},
+                "validity_rules": {"age": {"min": 17, "max": 90}},
+                "redundant_columns": [],
+            },
+        )
+
+        self.assertEqual(cleaned.loc[0, "age"], 17)
+        self.assertTrue(pd.isna(cleaned.loc[1, "age"]))
+        self.assertTrue(pd.isna(cleaned.loc[1, "workclass"]))
+
+    def test_label_free_predictions_preserve_every_input_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            input_path = Path(directory) / "new.csv"
+            output_path = Path(directory) / "predictions.csv"
+            pd.DataFrame({
+                "id": [101, 102, 103],
+                "feature": [0.1, 0.8, 0.5],
+                "sex": ["Female", "Male", "Female"],
+            }).to_csv(input_path, index=False)
+            pipeline = LogisticRegression().fit(
+                pd.DataFrame({"feature": [0.0, 0.2, 0.8, 1.0]}),
+                [0, 0, 1, 1],
+            )
+            config = {
+                "diagnostics": {
+                    "id_column": "id",
+                    "placeholder_tokens": [],
+                    "canonical_categories": {},
+                    "validity_rules": {},
+                    "redundant_columns": [],
+                },
+                "data": {
+                    "target": "label",
+                    "sensitive_attr": "sex",
+                    "drop_columns": ["id"],
+                },
+                "preprocessing": {"mnar_indicator_sources": []},
+                "prediction": {"path": str(input_path)},
+                "output": {"predictions_path": str(output_path)},
+                "evaluation": {"threshold": 0.5},
+            }
+
+            message = _predict_new_data(pipeline, config)
+            predictions = pd.read_csv(output_path)
+
+        self.assertIn("3 rows", message)
+        self.assertEqual(predictions["id"].tolist(), [101, 102, 103])
+        self.assertEqual(list(predictions.columns), ["id", "probability", "prediction"])
 
     def test_corrected_paired_test_validates_and_returns_probability(self):
         result = corrected_paired_test([0.8, 0.82, 0.79], [0.7, 0.75, 0.77], 0.5)
