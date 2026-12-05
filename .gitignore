@@ -8,5 +8,7 @@ __pycache__/
 .ipynb_checkpoints/
 *.egg-info/
 results/
+models/
+predictions.csv
 .tmp_zip_extract/
 .tmp_week5/

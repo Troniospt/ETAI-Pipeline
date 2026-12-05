@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import joblib
 import pandas as pd
 import yaml
 from sklearn.model_selection import StratifiedKFold
@@ -48,15 +49,17 @@ def make_cv(config: dict) -> StratifiedKFold:
 
 
 def _comparison_key(config: dict) -> str:
-    """Identify runs that used the same data, cleaning, preprocessing, and folds."""
+    """Identify runs that match apart from the imputer or anomaly method."""
     data_path = Path(config["data"]["path"])
     dataset_hash = hashlib.sha256(data_path.read_bytes()).hexdigest()
+    preprocessing = dict(config["preprocessing"])
+    preprocessing.pop("imputation", None)
     identity = {
         "dataset_sha256": dataset_hash,
         "data": config["data"],
         "test_set": config["test_set"],
         "diagnostics": config["diagnostics"],
-        "preprocessing": config["preprocessing"],
+        "preprocessing": preprocessing,
         "cv": {
             key: config["cv"].get(key)
             for key in ("n_splits", "shuffle", "random_state")
@@ -90,8 +93,13 @@ def _run(config: dict, cache_dir: str):
     model_config = config["model"]
     model_name = model_config["type"]
     selection_config = config.get("feature_selection", {})
+    anomaly_config = config.get("anomaly", {})
     pipeline = build_pipeline(
-        config["preprocessing"], model_config, selection_config, memory=cache_dir
+        config["preprocessing"],
+        model_config,
+        selection_config,
+        memory=cache_dir,
+        anomaly_config=anomaly_config,
     )
     outer_cv = make_cv(config)
     cv_config = config["cv"]
@@ -112,6 +120,7 @@ def _run(config: dict, cache_dir: str):
     )
     report_parts = [
         f"MODEL: {model_name}\n" + "=" * 60,
+        f"Anomaly method: {anomaly_config.get('method', 'none')}",
         "DEFAULT CROSS-VALIDATION",
         cv_report(default_scores, selection_metric),
     ]
@@ -177,7 +186,15 @@ def _run(config: dict, cache_dir: str):
     if tuned:
         final_pipeline.set_params(**study.best_params)
     final_pipeline.fit(X_dev, y_dev)
+    model_path = config.get("output", {}).get("model_path")
+    if model_path:
+        saved_path = _save_pipeline(final_pipeline, model_path)
+        report_parts.append(f"Fitted pipeline saved to {saved_path}.")
     preprocessed_names = final_pipeline.named_steps["prep"].get_feature_names_out()
+    if "anomaly" in final_pipeline.named_steps:
+        preprocessed_names = final_pipeline.named_steps[
+            "anomaly"
+        ].get_feature_names_out(preprocessed_names)
     if selection_config.get("enabled", False):
         selector = final_pipeline.named_steps["select"]
         kept_names = preprocessed_names[selector.get_support()]
@@ -218,8 +235,11 @@ def _run(config: dict, cache_dir: str):
         "selected_params": json.dumps(selected_params, sort_keys=True),
         "preprocessing": (
             f"encoder={config['preprocessing']['encoder']};"
-            f"scaler={config['preprocessing']['scaler']}"
+            f"scaler={config['preprocessing']['scaler']};"
+            f"numeric_imputer={config['preprocessing'].get('imputation', {}).get('numeric_strategy', 'median')};"
+            f"categorical_imputer={config['preprocessing'].get('imputation', {}).get('categorical_strategy', 'most_frequent')}"
         ),
+        "anomaly": anomaly_config.get("method", "none"),
         "selection_metric": selection_metric,
         "threshold": threshold,
         "feature_selection": json.dumps({
@@ -237,7 +257,12 @@ def _run(config: dict, cache_dir: str):
         "fold_scores": json.dumps([float(value) for value in validation_scores]),
         "dummy_mean": float(
             cross_validate_pipeline(
-                build_pipeline(config["preprocessing"], {"type": "dummy"}, memory=cache_dir),
+                build_pipeline(
+                    config["preprocessing"],
+                    {"type": "dummy"},
+                    memory=cache_dir,
+                    anomaly_config=anomaly_config,
+                ),
                 X_dev,
                 y_dev,
                 outer_cv,
@@ -256,7 +281,8 @@ def _run(config: dict, cache_dir: str):
     report_parts.append("COMPARABLE RUNS SCOREBOARD")
     report_parts.append(
         scoreboard[
-            ["run_id", "model", "feature_selection", "selection_metric", "score_mean", "score_std",
+            ["run_id", "model", "anomaly", "preprocessing", "feature_selection", "selection_metric",
+             "score_mean", "score_std",
              "dummy_mean", "untuned_mean", "tuned"]
         ].to_string(index=False, float_format=lambda value: f"{value:.3f}")
     )
@@ -327,6 +353,15 @@ def _predict_new_data(pipeline, config: dict):
         "prediction": predictions,
     }).to_csv(output, index=False)
     return f"New-data predictions: {len(ids)} rows saved to {output}."
+
+
+def _save_pipeline(pipeline, model_path: str) -> str:
+    """Persist the fitted pipeline without retaining a temporary preprocessing cache."""
+    path = Path(model_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pipeline.set_params(memory=None)
+    joblib.dump(pipeline, path)
+    return str(path)
 
 
 if __name__ == "__main__":

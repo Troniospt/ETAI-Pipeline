@@ -54,7 +54,14 @@ adult-specific rules handle `?` values and valid 17-year-olds; the fairness audi
 
 Feature selection retained `age`, `education_num`, `capital_gain`, `capital_loss`, `hours_per_week`, `v01`, `marital_status_Married-civ-spouse`, `marital_status_Never-married`, `occupation_Exec-managerial`, and `relationship_Wife`. The no-selection model met all three targets (ROC-AUC ≥ 0.90, accuracy ≥ 0.855, F1 ≥ 0.66); the locked test set was not used.
 
+Week 10:
+added config numeric imputation (median, mean, KNN, MICE, and random forest), scaled numeric features. main.py  saves the fitt pipeline, and the predict.py loads it to predict from a CSV while preserving every input row; the 20-row COMPAS example is included in data folder. In five-fold cross-validation, the median imputer achieved a ROC-AUC of 0.7230 ± 0.0136, with no statistically significant difference from the others, so I kept it as the simpler and faster option; run python main.py followed by python predict.py data/compas_new_people.csv predictions.csv to generate an output CSV with each person’s ID, predicted probability, and predicted class (0/1).
 
+Week 11
+Added an optional AnomalyScore pipeline step using Isolation Forest or LOF, fitted within each training fold and applied to new rows; the selected method is recorded in the run report and scoreboard. With tuning disabled, five-fold ROC-AUC was 0.7230 ± 0.0136 for no anomaly score, 0.7140 ± 0.0112 for Isolation Forest, and 0.7155 ± 0.0134 for LOF; paired tests found no significant improvement (p = 0.179 and p = 0.076). In the dev set, the top 5% by anomaly score had higher reoffending rates than the remaining 95% (Isolation Forest: 58.5% vs. 44.4%; LOF: 51.6% vs. 44.7%), so outliers were litle more likely to reoffend, but most were not reoffenders. To compare methods, set anomaly.method in config.yaml to none, isolation_forest, or lof and run python main.py for each; then run python predict.py data/compas_new_people.csv predictions.csv to generate one prediction per input row.
+
+Week 12
+Time-dependent data: The COMPAS dataset used in this project contains no screening or event date, so chronological cross-validation and a two-year label gap cannot be evaluated reliably. I retained stratified cross-validation and did not use row IDs as a substitute for dates. Learned preprocessing and model steps remain inside the pipeline and are fitted on each training fold, but these results do not measure performance on future time periods. A temporal evaluation would require dated COMPAS records covering a sufficient time span.
 
 
 This is the **starting point** for your semester project: a small but *complete* predictive pipeline -- every piece a real project needs (entry point, config, data loading, preprocessing, model, evaluation), just kept as simple as possible for now.

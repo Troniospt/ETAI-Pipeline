@@ -84,6 +84,9 @@ preprocessing:
   imputation:
     numeric_strategy: "median"
     categorical_strategy: "most_frequent"
+    n_neighbors: 5
+    max_iter: 10
+    n_estimators: 50
 
 model:
   type: "xgboost"
@@ -154,6 +157,7 @@ output:
   results_dir: "results/adult"
   scoreboard: "results/adult/runs.csv"
   predictions_path: "predictions/adult_predictions.csv"
+  model_path: "models/adult_model.joblib"
 
 prediction:
   path: "data/adult_new.csv"

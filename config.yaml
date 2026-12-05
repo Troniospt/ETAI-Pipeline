@@ -30,6 +30,12 @@ cv:
 evaluation:
   threshold: 0.5
 
+# Optional unsupervised feature appended after preprocessing.
+anomaly:
+  method: "none"  # none | isolation_forest | lof
+  n_neighbors: 20
+  random_state: 42
+
 # The week 3 diagnosis, written down as cleaning rules (found in Practical/W3/notebooks/01_eda_introduction.ipynb).
 # clean_dataset() in src/preprocessing.py reads everything below, so it never hardcodes COMPAS's column names.
 diagnostics:
@@ -90,6 +96,9 @@ preprocessing:
   imputation:
     numeric_strategy: "median"        # applies to age, juv_fel_count, juv_misd_count, juv_other_count, priors_count
     categorical_strategy: "most_frequent"   # applies to sex, age_cat, c_charge_degree
+    n_neighbors: 5
+    max_iter: 10
+    n_estimators: 50
 
 model:
   type: "xgboost" # dummy | logistic_regression | decision_tree | random_forest | oblique_random_forest | adaboost | gradient_boosting | hist_gradient_boosting | naive_bayes | xgboost
@@ -173,3 +182,4 @@ tuning:
 output:
   results_dir: "results"   # each run's full report is saved here as a timestamped .txt file
   scoreboard: "results/runs.csv"
+  model_path: "models/model.joblib"

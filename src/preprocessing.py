@@ -19,14 +19,78 @@ Two things every function here respects, on purpose:
 """
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import IsolationForest
+from sklearn.experimental import enable_iterative_imputer  # pyright: ignore[reportUnusedImport]
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.pipeline import Pipeline
-from sklearn.impute import SimpleImputer
+from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
 from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.neighbors import LocalOutlierFactor
 from sklearn.preprocessing import (
     OneHotEncoder, OrdinalEncoder, TargetEncoder, StandardScaler, MinMaxScaler, RobustScaler,
 )
+from sklearn.utils.validation import check_is_fitted
 from category_encoders import CountEncoder
+
+
+class AnomalyScore(TransformerMixin, BaseEstimator):
+    """Append an unsupervised score for how unusual each preprocessed row is."""
+
+    def __init__(
+        self,
+        method: str = "isolation_forest",
+        n_neighbors: int = 20,
+        random_state=None,
+    ):
+        self.method = method
+        self.n_neighbors = n_neighbors
+        self.random_state = random_state
+
+    def fit(self, X, y=None):
+        X = np.asarray(X)
+        if self.method == "isolation_forest":
+            self.detector_ = IsolationForest(random_state=self.random_state)
+        elif self.method == "lof":
+            self.detector_ = LocalOutlierFactor(
+                n_neighbors=self.n_neighbors, novelty=True
+            )
+        else:
+            raise ValueError(
+                f"Unknown anomaly method: {self.method}. "
+                "Options: isolation_forest, lof"
+            )
+        self.detector_.fit(X)
+        self.n_features_in_ = X.shape[1]
+        return self
+
+    def fit_transform(self, X, y=None, **fit_params):
+        X = np.asarray(X)
+        self.fit(X, y)
+        if self.method == "lof":
+            scores = -self.detector_.negative_outlier_factor_
+        else:
+            scores = -self.detector_.score_samples(X)
+        return np.column_stack((X, scores))
+
+    def transform(self, X):
+        check_is_fitted(self, "detector_")
+        X = np.asarray(X)
+        scores = -self.detector_.score_samples(X)
+        return np.column_stack((X, scores))
+
+    def get_feature_names_out(self, input_features=None):
+        check_is_fitted(self, "detector_")
+        if input_features is None:
+            input_features = [
+                f"x{index}" for index in range(self.n_features_in_)
+            ]
+        elif len(input_features) != self.n_features_in_:
+            raise ValueError(
+                "input_features must have one name for each input feature."
+            )
+        return np.append(np.asarray(input_features, dtype=object), "anomaly_score")
 
 
 def flag_invalid_values(df: pd.DataFrame, rules: dict) -> pd.DataFrame:
@@ -151,15 +215,40 @@ _ENCODERS = {
     "target": lambda seed: TargetEncoder(target_type="binary", cv=StratifiedKFold(5, shuffle=True, random_state=seed)),
 }
 
+_NUMERIC_IMPUTERS = {
+    "median": lambda config: SimpleImputer(
+        strategy=config.get("numeric_strategy", "median")
+    ),
+    "mean": lambda config: SimpleImputer(
+        strategy=config.get("numeric_strategy", "mean")
+    ),
+    "knn": lambda config: KNNImputer(
+        n_neighbors=config.get("n_neighbors", 5)
+    ),
+    "iterative": lambda config: IterativeImputer(
+        max_iter=config.get("max_iter", 10),
+        random_state=config.get("random_state"),
+    ),
+    "random_forest": lambda config: IterativeImputer(
+        estimator=RandomForestRegressor(
+            n_estimators=config.get("n_estimators", 50),
+            min_samples_leaf=5,
+            random_state=config.get("random_state"),
+            n_jobs=-1,
+        ),
+        max_iter=config.get("max_iter", 10),
+        random_state=config.get("random_state"),
+    ),
+}
+
 
 def build_preprocessor(preprocessing_config: dict) -> ColumnTransformer:
     """
-    Factory: builds a leak-safe ColumnTransformer for the chosen encoder/scaler pair --
-    read from `config.yaml`'s `preprocessing` section (chosen there, not hardcoded
-    here). Every encoder tolerates unseen
-    categories at transform time. Nothing is fit here: fitting happens later, on the
-    training part of each CV fold only, because this object is placed *inside* the
-    model's sklearn Pipeline (see main.py).
+    Factory: builds a leak-safe ColumnTransformer from `config.yaml`. Numeric columns
+    are scaled before imputation so distance-based methods compare them on one scale.
+    Every encoder tolerates unseen categories at transform time. Nothing is fit here:
+    fitting happens later, on the training part of each CV fold only, because this
+    object is placed inside the model's sklearn Pipeline.
     """
     encoder_name = preprocessing_config["encoder"]
     scaler_name = preprocessing_config["scaler"]
@@ -171,10 +260,23 @@ def build_preprocessor(preprocessing_config: dict) -> ColumnTransformer:
     scaler_factory = _SCALERS[scaler_name]
     scaler = scaler_factory() if callable(scaler_factory) else scaler_factory
     encoder = _ENCODERS[encoder_name](preprocessing_config.get("random_state"))
+    numeric_strategy = imputation.get("numeric_strategy", "median")
+    if numeric_strategy not in _NUMERIC_IMPUTERS:
+        raise ValueError(
+            f"Unknown numeric_strategy: {numeric_strategy}. "
+            f"Options: {list(_NUMERIC_IMPUTERS)}"
+        )
+    imputation_config = {
+        **imputation,
+        "random_state": preprocessing_config.get("random_state"),
+    }
 
     numeric_pipeline = Pipeline([
-        ("impute", SimpleImputer(strategy=imputation.get("numeric_strategy", "median"))),
         ("scale", scaler),
+        (
+            "impute",
+            _NUMERIC_IMPUTERS[numeric_strategy](imputation_config),
+        ),
     ])
     categorical_pipeline = Pipeline([
         ("impute", SimpleImputer(strategy=imputation.get("categorical_strategy", "most_frequent"))),

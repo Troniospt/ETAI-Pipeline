@@ -20,9 +20,12 @@ def save_run(
     header = (
         f"Run: {timestamp}\n"
         f"Model: {model['type']} params={model.get('params', {})}\n"
+        f"Anomaly method: {config.get('anomaly', {}).get('method', 'none')}\n"
         f"Feature selection: {config.get('feature_selection', {'enabled': False})}\n"
         f"Preprocessing: encoder={config['preprocessing']['encoder']}  "
-        f"scaler={config['preprocessing']['scaler']}\n"
+        f"scaler={config['preprocessing']['scaler']}  "
+        f"numeric_imputer={config['preprocessing'].get('imputation', {}).get('numeric_strategy', 'median')}  "
+        f"categorical_imputer={config['preprocessing'].get('imputation', {}).get('categorical_strategy', 'most_frequent')}\n"
         f"CV: {cv['n_splits']} stratified folds  shuffle={cv.get('shuffle', True)}  "
         f"random_state={cv.get('random_state')}  "
         f"selection_metric={cv['selection_metric']}  metrics={cv['metrics']}\n"

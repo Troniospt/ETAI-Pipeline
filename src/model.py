@@ -15,7 +15,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.utils.validation import check_is_fitted, validate_data
 from xgboost import XGBClassifier
 
-from src.preprocessing import build_preprocessor
+from src.preprocessing import AnomalyScore, build_preprocessor
 
 
 def oblique_random_forest(n_estimators: int = 100, n_components: int = 10, density="auto",
@@ -109,9 +109,25 @@ def build_pipeline(
     model_config: dict,
     selection_config: dict = None,
     memory=None,
+    anomaly_config: dict = None,
 ) -> Pipeline:
-    """Build a leak-safe preprocessing, selection, and model pipeline."""
+    """Build a leak-safe preprocessing, anomaly scoring, selection, and model pipeline."""
     steps = [("prep", build_preprocessor(preprocessing_config))]
+    anomaly_method = (anomaly_config or {}).get("method", "none")
+    if anomaly_method not in {"none", "isolation_forest", "lof"}:
+        raise ValueError(
+            f"Unknown anomaly method: {anomaly_method}. "
+            "Options: none, isolation_forest, lof"
+        )
+    if anomaly_method != "none":
+        steps.append((
+            "anomaly",
+            AnomalyScore(
+                method=anomaly_method,
+                n_neighbors=(anomaly_config or {}).get("n_neighbors", 20),
+                random_state=(anomaly_config or {}).get("random_state"),
+            ),
+        ))
     if selection_config and selection_config.get("enabled", False):
         steps.append((
             "select",
